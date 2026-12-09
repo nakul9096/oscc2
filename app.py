@@ -1,48 +1,55 @@
-"""
-OSCC lesion-image prediction API  (Flask)
-
-POST /predict_image   multipart/form-data, field "image"  ->  JSON
-GET  /health
-
-Preprocessing mirrors train_model.py exactly:
-RGB -> 224x224 (bilinear) -> MobileNetV2 preprocess_input -> model.predict
-"""
 import io
 import os
-
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+import threading
 
 import numpy as np
-import tensorflow as tf
+from ai_edge_litert.interpreter import Interpreter
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from PIL import Image, ImageOps, UnidentifiedImageError
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 
 IMG_SIZE = 224
-MODEL_PATH = os.getenv("MODEL_PATH", "best_oscc_model.keras")
+MODEL_PATH = os.getenv("MODEL_PATH", "oscc_model.tflite")
 THRESHOLD = float(os.getenv("THRESHOLD", "0.5"))
 
 # train_model.py used flow_from_directory(class_mode="binary"), so the sigmoid
-# output is P(class index 1) and class 1 is the alphabetically-later folder.
-# camera_test.py treats  output > 0.5  as NON-CANCER, i.e. sigmoid = P(normal).
-# If your folders were the other way round, set CANCER_IS_CLASS_1=1 on Render.
+# output is P(class index 1). camera_test.py treats  output > 0.5  as NON-CANCER,
+# i.e. sigmoid = P(normal). If your folders were the other way round,
+# set CANCER_IS_CLASS_1=1 on Render.
 CANCER_IS_CLASS_1 = os.getenv("CANCER_IS_CLASS_1", "0") == "1"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB
 CORS(app, origins=os.getenv("ALLOWED_ORIGINS", "*").split(","))
 
-model = tf.keras.models.load_model(MODEL_PATH, compile=False)
-model.predict(np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32), verbose=0)  # warm-up
+_interp = Interpreter(model_path=MODEL_PATH, num_threads=2)
+_interp.allocate_tensors()
+_in = _interp.get_input_details()[0]["index"]
+_out = _interp.get_output_details()[0]["index"]
+_lock = threading.Lock()   # a TFLite interpreter is not thread-safe
+
+
+def predict_raw(x: np.ndarray) -> float:
+    with _lock:
+        _interp.set_tensor(_in, x)
+        _interp.invoke()
+        return float(_interp.get_tensor(_out)[0][0])
 
 
 def prepare(file_bytes: bytes) -> np.ndarray:
     img = Image.open(io.BytesIO(file_bytes))
     img = ImageOps.exif_transpose(img).convert("RGB")
     img = img.resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR)
-    arr = np.asarray(img, dtype=np.float32)
-    return np.expand_dims(preprocess_input(arr), axis=0)
+    arr = np.asarray(img, dtype=np.float32) / 127.5 - 1.0   # MobileNetV2 preprocess_input
+    return np.expand_dims(arr, axis=0)
+
+
+predict_raw(np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32))  # warm-up
+
+
+@app.get("/")
+def index():
+    return jsonify(service="OSCC lesion image API", endpoints=["/health", "/predict_image"])
 
 
 @app.get("/health")
@@ -60,7 +67,7 @@ def predict_image():
     except (UnidentifiedImageError, OSError):
         return jsonify(error="File is not a readable image."), 400
 
-    raw = float(model.predict(x, verbose=0)[0][0])
+    raw = predict_raw(x)
     cancer_p = raw if CANCER_IS_CLASS_1 else 1.0 - raw
     is_cancer = cancer_p >= THRESHOLD
 
